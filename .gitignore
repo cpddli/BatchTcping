@@ -1,0 +1,15 @@
+# 运行时生成的本地配置与临时文件
+*.ini
+crash.log
+debug.log
+*.new
+update_*.cmd
+*.bak
+
+# 本机生成的签名证书（私钥只在本机）
+代码签名证书.cer
+
+# 编译产物（发布走 GitHub Releases，不纳入仓库历史）
+批量TCPing.exe
+tcping-cli.exe
+cert.cer

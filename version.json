@@ -1,0 +1,5 @@
+{
+  "version": "1.2.0",
+  "url": "https://github.com/cpddli/BatchTcping/releases/download/v1.2.0/BatchTcping.exe",
+  "notes": "首个自动更新版本：支持 IPv4/IPv6 域名解析选择、直接测速、快速添加 DNS 记录、客户端检查更新。"
+}
