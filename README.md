@@ -1,4 +1,4 @@
-# 批量 TCPing 工具 v1.2.2
+# 批量 TCPing 工具 v1.2.3
 
 一个 Windows 小工具：粘贴一批 IP / 域名，批量测试 TCP 端口连通性和延迟；对成功的主机再做**批量下载测速**，最后按速度挑出最快的 IP，并能**一键把挑好的 IP 加到你自己的 CF DNS 记录**里。免安装，双击即用。
 
@@ -63,6 +63,7 @@
 - **不计入连接、TLS 握手和首字节等待（TTFB）**：TTFB 单独记录在悬停提示里，不再拉低吞吐量。
 - **跳过慢启动**：从正文第一个字节开始，先预热 300ms 不计入；之后至少要有 200ms 且 64KB 的稳态样本才采用。极快（整个下载在预热期内完成）或极慢的兜底情况才退回按整次请求平均。
 - **停滞不再算成低速度**：连续 3 秒收不到任何数据就判定“下载停滞”，自动重试，单个 IP 最多尝试 3 次；连接中断、提前断开也会自动重试。重试成功的状态显示 `正常·重试N`。
+- **慢样本自动复测**：单条到 CF 边缘的 TCP 连接可能瞬时限速到 1–2 Mbps，换一条新连接又能跑到 40–70 Mbps（实测同一 IP 在不同轮次会在 1 Mbps 和 60 Mbps 之间跳变，curl 直连同样复现，不是工具缓存或换 IP 的 bug）。首轮“限时未下完”的样本会立即换新连接重试（最多共 3 次）；整批跑完并冷却 3 秒后，仍限时的样本会再复测一轮（最多 2 次），最终取各次中最快的结果，状态显示 `正常·重试N次` 或 `重试N次·限时Xs·已下XMB`。
 - **超时但仍在稳定传输**会按稳态速度给出结果，并标注 `限时Xs·已下XMB`，不会伪装成完整下载；真正卡死、重试后仍无数据的显示失败原因。
 - 测速结果显示在列表的 **测速(Mbps)** 和 **测速结果** 两列；悬停可看计量字节/秒数、首字节延迟、重试次数和限时说明。点表头可排序，失败/未测的永远排在后面。
 - 测速时也可以随时按“停止 (Esc)”，当前 IP 会中断，已完成的成绩保留。
@@ -264,8 +265,8 @@ tcping-cli.exe --help
 
 ```json
 {
-  "version": "1.2.2",
-  "url": "https://github.com/cpddli/BatchTcping/releases/download/v1.2.2/BatchTcping.exe",
+  "version": "1.2.3",
+  "url": "https://github.com/cpddli/BatchTcping/releases/download/v1.2.3/BatchTcping.exe",
   "notes": "更新说明"
 }
 ```
@@ -280,7 +281,7 @@ tcping-cli.exe --help
 2. 把 `Updater.cs` 顶部的 `AppInfo.Version` 和根目录 `version.json` 的 `version`、`url` 同步改大；
 3. 重新编译两个 exe；
 4. `git add -A && git commit && git push`（把源码、version.json 推上去）；
-5. 在 GitHub 建 Release（tag `v1.2.2`），把编译好的 `批量TCPing.exe` 上传为资产 **`BatchTcping.exe`**，同时把 `version.json` 也上传为资产 **`version.json`**；
+5. 在 GitHub 建 Release（tag `v1.2.3`），把编译好的 `批量TCPing.exe` 上传为资产 **`BatchTcping.exe`**，同时把 `version.json` 也上传为资产 **`version.json`**；
 6. 客户端点“检查更新”即可拉取新版本。
 
 > “下次改动自动推送”：源码都在仓库里，每次改完跑第 3、4 步就能把改动推到 GitHub；客户端无需重新下载整个仓库，点“检查更新”就拿到新 exe。

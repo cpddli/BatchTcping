@@ -1,5 +1,5 @@
 {
-  "version": "1.2.2",
-  "url": "https://github.com/cpddli/BatchTcping/releases/download/v1.2.2/BatchTcping.exe",
-  "notes": "测速逻辑升级：剔除首字节等待并跳过慢启动，按稳态区间计算吞吐量；连续 3 秒无数据判定停滞并自动重试，不再把卡住的连接误报为 0.x Mbps。冲排名建议测速并发设为 1。"
+  "version": "1.2.3",
+  "url": "https://github.com/cpddli/BatchTcping/releases/download/v1.2.3/BatchTcping.exe",
+  "notes": "修复单连接瞬时限速导致的测速假低值：限时未下完的慢样本会立即换连接重试，并在整批跑完后冷却复测，取各次最高速度；实测 1.x Mbps 的 IP 复测可恢复到 40-70 Mbps。"
 }

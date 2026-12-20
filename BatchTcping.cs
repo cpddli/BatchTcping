@@ -986,6 +986,7 @@ namespace BatchTcping
         public string Error = "";
         public string Note = "";
         public bool Retryable;
+        public bool Incomplete;
         public int Attempts = 1;
         public double TtfbMs;
 
@@ -1019,6 +1020,8 @@ namespace BatchTcping
         // 连续 3 秒收不到任何数据就判定为停滞并自动重试，不再把卡死的连接算成 0.x Mbps
         private const int StallTimeoutMs = 3000;
         private const int MaxAttempts = 3;
+        // 复测不需要等满整个超时：4 秒足够判断一条连接是“快车道”还是被限到 1-2 Mbps
+        private const int RetryTimeoutMs = 4000;
         private const long MinValidBytes = 4096;
 
         private static readonly RemoteCertificateValidationCallback IgnoreCertificateErrors =
@@ -1026,21 +1029,77 @@ namespace BatchTcping
 
         public static SpeedSample Run(string url, string ip, int maxBytes, int timeoutMs, CancellationToken token)
         {
+            return RunCore(url, ip, maxBytes, timeoutMs, RetryTimeoutMs, MaxAttempts, token);
+        }
+
+        /// <summary>首轮“限时未下完”的 IP 稍后复测：首轮最多 5 秒，最多再试 2 次。</summary>
+        public static SpeedSample RunDeferred(string url, string ip, int maxBytes, int timeoutMs, CancellationToken token)
+        {
+            return RunCore(url, ip, maxBytes, Math.Min(timeoutMs, 5000), RetryTimeoutMs, 2, token);
+        }
+
+        /// <summary>两次结果取更可信/更快的一次，并把累计尝试次数记到返回样本上。</summary>
+        public static SpeedSample Better(SpeedSample a, SpeedSample b)
+        {
+            if (a == null) return b;
+            if (b == null) return a;
+            SpeedSample chosen;
+            if (a.Ok && b.Ok) chosen = b.Mbps > a.Mbps ? b : a;
+            else if (b.Ok && !a.Ok) chosen = b;
+            else chosen = a;
+            int total = Math.Max(1, a.Attempts) + Math.Max(1, b.Attempts);
+            chosen.Attempts = total;
+            return chosen;
+        }
+
+        private static SpeedSample RunCore(string url, string ip, int maxBytes, int firstTimeoutMs,
+            int retryTimeoutMs, int maxAttempts, CancellationToken token)
+        {
+            SpeedSample best = null;
             SpeedSample last = null;
-            for (int attempt = 1; attempt <= MaxAttempts; attempt++)
+            int attemptsMade = 0;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
                 if (token.IsCancellationRequested) return SpeedSample.Fail("已取消");
-                SpeedSample sample = RunOnce(url, ip, maxBytes, timeoutMs, token);
+                int attemptTimeout = attempt == 1 ? firstTimeoutMs : Math.Min(firstTimeoutMs, retryTimeoutMs);
+                SpeedSample sample = RunOnce(url, ip, maxBytes, attemptTimeout, token);
+                attemptsMade = attempt;
                 sample.Attempts = attempt;
-                if (sample.Ok) return sample;
+                if (sample.Ok)
+                {
+                    if (best == null || sample.Mbps > best.Mbps) best = sample;
+                    // 下完了目标字节数，结果完整；否则是“限时未下完”，换一条新连接复测看能否跑到快车道
+                    if (!sample.Incomplete)
+                    {
+                        best.Attempts = attemptsMade;
+                        return best;
+                    }
+                    last = sample;
+                    // 给对端/路径一个短暂缓冲，再换一条新 TCP 连接复测
+                    try
+                    {
+                        if (token.WaitHandle.WaitOne(200)) return SpeedSample.Fail("已取消");
+                    }
+                    catch (ObjectDisposedException) { return SpeedSample.Fail("已取消"); }
+                    continue;
+                }
                 last = sample;
-                if (!sample.Retryable || attempt >= MaxAttempts) break;
+                if (!sample.Retryable)
+                {
+                    if (best != null) { best.Attempts = attemptsMade; return best; }
+                    return sample;
+                }
                 // 短暂停顿后重试；用 WaitHandle 等待以便“停止”按钮能立即中断
                 try
                 {
                     if (token.WaitHandle.WaitOne(150)) return SpeedSample.Fail("已取消");
                 }
                 catch (ObjectDisposedException) { return SpeedSample.Fail("已取消"); }
+            }
+            if (best != null)
+            {
+                best.Attempts = attemptsMade;
+                return best;
             }
             if (last == null) last = SpeedSample.Fail("未知错误");
             return last;
@@ -1301,7 +1360,10 @@ namespace BatchTcping
                 result.Mbps = rateBytes * 8.0 / rateSeconds / 1000000.0;
                 result.TtfbMs = ttfbMs;
                 if (timedOut && !reachedTarget)
+                {
                     result.Note = "限时" + (timeoutMs / 1000) + "s·已下" + mbText + "MB";
+                    result.Incomplete = true;
+                }
                 return result;
             }
             catch (Exception ex)
@@ -1437,8 +1499,13 @@ namespace BatchTcping
             if (!r.SpeedAttempted) return "-";
             if (r.Mbps >= 0)
             {
+                if (r.SpeedAttempts > 1)
+                {
+                    string retry = "重试" + (r.SpeedAttempts - 1).ToString(CultureInfo.InvariantCulture) + "次";
+                    if (!string.IsNullOrEmpty(r.SpeedNote)) return Shorten(retry + "·" + r.SpeedNote, 40);
+                    return "正常·" + retry;
+                }
                 if (!string.IsNullOrEmpty(r.SpeedNote)) return Shorten(r.SpeedNote, 40);
-                if (r.SpeedAttempts > 1) return "正常·重试" + (r.SpeedAttempts - 1).ToString(CultureInfo.InvariantCulture);
                 return "正常";
             }
             return Shorten(r.SpeedError, 40);
@@ -2643,6 +2710,9 @@ namespace BatchTcping
             {
                 workers[w] = Task.Run(delegate
                 {
+                    List<int> deferredIndex = new List<int>();
+                    List<SpeedSample> deferredSample = new List<SpeedSample>();
+
                     while (!token.IsCancellationRequested)
                     {
                         int i = Interlocked.Increment(ref next);
@@ -2658,10 +2728,53 @@ namespace BatchTcping
                             sample = SpeedSample.Fail("错误 " + Fmt.Shorten(ex.Message, 40));
                         }
 
+                        // “限时未下完”的慢样本先留着，等所有 IP 首轮跑完、冷却几秒后再复测，
+                        // 避免把被瞬时限速到 1-2 Mbps 的 IP 误判成差 IP。
+                        if (sample.Ok && sample.Incomplete)
+                        {
+                            deferredIndex.Add(i);
+                            deferredSample.Add(sample);
+                            continue;
+                        }
+
                         SpeedUpdate update = new SpeedUpdate();
                         update.Result = targets[i];
                         update.Sample = sample;
                         _speedQueue.Enqueue(update);
+                    }
+
+                    if (deferredIndex.Count > 0)
+                    {
+                        bool canceled = token.IsCancellationRequested;
+                        if (!canceled)
+                        {
+                            try { canceled = token.WaitHandle.WaitOne(3000); }
+                            catch (ObjectDisposedException) { canceled = true; }
+                        }
+                        for (int j = 0; j < deferredIndex.Count; j++)
+                        {
+                            int idx = deferredIndex[j];
+                            SpeedSample finalSample = deferredSample[j];
+                            if (!canceled && !token.IsCancellationRequested)
+                            {
+                                SpeedSample retry = null;
+                                try
+                                {
+                                    retry = SpeedTester.RunDeferred(url, targets[idx].Spec.Host, maxBytes, timeoutMs, token);
+                                }
+                                catch { }
+                                if (retry != null) finalSample = SpeedTester.Better(finalSample, retry);
+                            }
+                            else
+                            {
+                                canceled = true;
+                            }
+
+                            SpeedUpdate update = new SpeedUpdate();
+                            update.Result = targets[idx];
+                            update.Sample = finalSample;
+                            _speedQueue.Enqueue(update);
+                        }
                     }
                 });
             }
@@ -2832,7 +2945,7 @@ namespace BatchTcping
                         "\r\n测速：{0:0.0} Mbps（计量 {1:0.0} MB / {2:0.00} 秒，首字节 {3:0} ms）",
                         r.Mbps, r.SpeedBytes / 1048576.0, r.SpeedSeconds, r.SpeedTtfbMs);
                     if (r.SpeedAttempts > 1)
-                        tip += "，前 " + (r.SpeedAttempts - 1).ToString(CultureInfo.InvariantCulture) + " 次异常已自动重试";
+                        tip += "，共尝试 " + r.SpeedAttempts.ToString(CultureInfo.InvariantCulture) + " 次取最高";
                     if (!string.IsNullOrEmpty(r.SpeedNote))
                         tip += "\r\n" + r.SpeedNote;
                 }
@@ -3783,6 +3896,7 @@ namespace BatchTcping
             int done = 0;
             int workerCount = Math.Min(Math.Max(1, concurrency), targets.Count);
             Task[] workers = new Task[workerCount];
+            SpeedSample[] samples = new SpeedSample[targets.Count];
             Stopwatch sw = Stopwatch.StartNew();
 
             for (int w = 0; w < workerCount; w++)
@@ -3794,36 +3908,16 @@ namespace BatchTcping
                         int i = Interlocked.Increment(ref next);
                         if (i >= targets.Count) return;
 
-                        CheckResult r = targets[i];
                         SpeedSample sample;
                         try
                         {
-                            sample = SpeedTester.Run(url, r.Spec.Host, maxBytes, timeoutMs, CancellationToken.None);
+                            sample = SpeedTester.Run(url, targets[i].Spec.Host, maxBytes, timeoutMs, CancellationToken.None);
                         }
                         catch (Exception ex)
                         {
                             sample = SpeedSample.Fail("错误 " + Fmt.Shorten(ex.Message, 40));
                         }
-
-                        r.SpeedAttempted = true;
-                        if (sample.Ok)
-                        {
-                            r.Mbps = sample.Mbps;
-                            r.SpeedBytes = sample.Bytes;
-                            r.SpeedSeconds = sample.Seconds;
-                            r.SpeedError = "";
-                            r.SpeedNote = sample.Note ?? "";
-                        }
-                        else
-                        {
-                            r.Mbps = -1;
-                            r.SpeedBytes = 0;
-                            r.SpeedSeconds = 0;
-                            r.SpeedError = sample.Error;
-                            r.SpeedNote = "";
-                        }
-                        r.SpeedAttempts = sample.Attempts;
-                        r.SpeedTtfbMs = sample.TtfbMs;
+                        samples[i] = sample;
 
                         int d = Interlocked.Increment(ref done);
                         if (!Console.IsErrorRedirected && targets.Count > 5 && (d % 5 == 0 || d == targets.Count))
@@ -3833,8 +3927,36 @@ namespace BatchTcping
             }
 
             Task.WhenAll(workers).GetAwaiter().GetResult();
-            sw.Stop();
             if (!Console.IsErrorRedirected && targets.Count > 5) Console.Error.WriteLine();
+
+            for (int i = 0; i < targets.Count; i++) ApplySpeedSample(targets[i], samples[i]);
+
+            // 首轮“限时未下完”的慢样本，等全部 IP 跑完并冷却 3 秒后再复测，避免瞬时限速误判。
+            List<int> deferred = new List<int>();
+            for (int i = 0; i < targets.Count; i++)
+            {
+                if (samples[i] != null && samples[i].Ok && samples[i].Incomplete) deferred.Add(i);
+            }
+            if (deferred.Count > 0)
+            {
+                Console.WriteLine("首轮有 " + deferred.Count.ToString(CultureInfo.InvariantCulture) + " 个限时未下完的样本，冷却 3 秒后复测…");
+                Thread.Sleep(3000);
+                for (int j = 0; j < deferred.Count; j++)
+                {
+                    int idx = deferred[j];
+                    SpeedSample retry = null;
+                    try
+                    {
+                        retry = SpeedTester.RunDeferred(url, targets[idx].Spec.Host, maxBytes, timeoutMs, CancellationToken.None);
+                    }
+                    catch { }
+                    SpeedSample finalSample = SpeedTester.Better(samples[idx], retry);
+                    samples[idx] = finalSample;
+                    ApplySpeedSample(targets[idx], finalSample);
+                }
+            }
+
+            sw.Stop();
 
             int ok = 0;
             double avg = 0;
@@ -3851,6 +3973,30 @@ namespace BatchTcping
                 "测速完成：成功 {0}/{1}，用时 {2:0.0} 秒{3}",
                 ok, targets.Count, sw.Elapsed.TotalSeconds,
                 ok > 0 ? string.Format(CultureInfo.CurrentCulture, "，平均 {0:0.0} Mbps", avg / ok) : ""));
+        }
+
+        private static void ApplySpeedSample(CheckResult r, SpeedSample sample)
+        {
+            if (r == null || sample == null) return;
+            r.SpeedAttempted = true;
+            if (sample.Ok)
+            {
+                r.Mbps = sample.Mbps;
+                r.SpeedBytes = sample.Bytes;
+                r.SpeedSeconds = sample.Seconds;
+                r.SpeedError = "";
+                r.SpeedNote = sample.Note ?? "";
+            }
+            else
+            {
+                r.Mbps = -1;
+                r.SpeedBytes = 0;
+                r.SpeedSeconds = 0;
+                r.SpeedError = sample.Error;
+                r.SpeedNote = "";
+            }
+            r.SpeedAttempts = sample.Attempts;
+            r.SpeedTtfbMs = sample.TtfbMs;
         }
 
         private static void PrintSpeedSummary(CheckResult[] results)
@@ -4008,7 +4154,7 @@ namespace BatchTcping
             Console.WriteLine();
             Console.WriteLine("测速说明：");
             Console.WriteLine("  测速会连接每个 IP 的 443（按测速地址的端口），用 SNI/Host=测速地址域名下载数据；");
-            Console.WriteLine("  吞吐量取首字节之后的稳态区间（跳过前 300ms 慢启动），停滞 3 秒或提前断开会自动重试（最多 3 次）；");
+            Console.WriteLine("  吞吐量取首字节之后的稳态区间（跳过前 300ms 慢启动）；停滞/断开会重试，限时未下完的慢样本会换连接复测并取最高；");
             Console.WriteLine("  若开着 Clash TUN / 全局代理，测到的是代理链路速度，测直连请先关闭 TUN。");
             Console.WriteLine();
             Console.WriteLine("退出码：0 = 全部成功，1 = 有失败主机，2 = 参数或输入错误");
