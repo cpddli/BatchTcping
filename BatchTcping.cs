@@ -53,6 +53,9 @@ namespace BatchTcping
         public long SpeedBytes;
         public double SpeedSeconds;
         public string SpeedError = "";
+        public string SpeedNote = "";
+        public int SpeedAttempts;
+        public double SpeedTtfbMs;
 
         public bool SpeedOk
         {
@@ -981,11 +984,23 @@ namespace BatchTcping
         public long Bytes;
         public double Seconds;
         public string Error = "";
+        public string Note = "";
+        public bool Retryable;
+        public int Attempts = 1;
+        public double TtfbMs;
 
         public static SpeedSample Fail(string error)
         {
             SpeedSample s = new SpeedSample();
             s.Error = error;
+            return s;
+        }
+
+        public static SpeedSample Fail(string error, bool retryable)
+        {
+            SpeedSample s = new SpeedSample();
+            s.Error = error;
+            s.Retryable = retryable;
             return s;
         }
     }
@@ -999,11 +1014,39 @@ namespace BatchTcping
     internal static class SpeedTester
     {
         private const int HeaderLimit = 65536;
+        // 吞吐量只统计首字节之后、跳过前 300ms 慢启动阶段的稳态区间
+        private const int WarmupMs = 300;
+        // 连续 3 秒收不到任何数据就判定为停滞并自动重试，不再把卡死的连接算成 0.x Mbps
+        private const int StallTimeoutMs = 3000;
+        private const int MaxAttempts = 3;
+        private const long MinValidBytes = 4096;
 
         private static readonly RemoteCertificateValidationCallback IgnoreCertificateErrors =
             delegate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors) { return true; };
 
         public static SpeedSample Run(string url, string ip, int maxBytes, int timeoutMs, CancellationToken token)
+        {
+            SpeedSample last = null;
+            for (int attempt = 1; attempt <= MaxAttempts; attempt++)
+            {
+                if (token.IsCancellationRequested) return SpeedSample.Fail("已取消");
+                SpeedSample sample = RunOnce(url, ip, maxBytes, timeoutMs, token);
+                sample.Attempts = attempt;
+                if (sample.Ok) return sample;
+                last = sample;
+                if (!sample.Retryable || attempt >= MaxAttempts) break;
+                // 短暂停顿后重试；用 WaitHandle 等待以便“停止”按钮能立即中断
+                try
+                {
+                    if (token.WaitHandle.WaitOne(150)) return SpeedSample.Fail("已取消");
+                }
+                catch (ObjectDisposedException) { return SpeedSample.Fail("已取消"); }
+            }
+            if (last == null) last = SpeedSample.Fail("未知错误");
+            return last;
+        }
+
+        private static SpeedSample RunOnce(string url, string ip, int maxBytes, int timeoutMs, CancellationToken token)
         {
             TcpClient client = null;
             Stopwatch total = new Stopwatch();
@@ -1069,23 +1112,37 @@ namespace BatchTcping
                 stream.Write(requestBytes, 0, requestBytes.Length);
                 stream.Flush();
 
+                long frequency = Stopwatch.Frequency;
+                long warmupTicks = WarmupMs * frequency / 1000;
                 byte[] buffer = new byte[65536];
                 byte[] header = new byte[HeaderLimit];
                 int headerLength = 0;
                 int headerEnd = -1;
+                double ttfbMs = 0;
+                long lastReadTimestamp = 0;
 
+                // 先读完响应头。首字节时间（TTFB）只用于展示，不计入吞吐量。
                 while (headerEnd < 0)
                 {
                     if (token.IsCancellationRequested) return SpeedSample.Fail("已取消");
-                    if (total.ElapsedMilliseconds > timeoutMs) return SpeedSample.Fail("读取响应超时");
+                    int remainingOverall = timeoutMs - (int)total.ElapsedMilliseconds;
+                    if (remainingOverall <= 0) return SpeedSample.Fail("读取响应超时", true);
+                    try { stream.ReadTimeout = Math.Max(1, Math.Min(remainingOverall, StallTimeoutMs)); }
+                    catch { }
 
                     int n;
                     try { n = stream.Read(buffer, 0, buffer.Length); }
-                    catch (IOException) { return SpeedSample.Fail("连接中断"); }
+                    catch (IOException)
+                    {
+                        if (token.IsCancellationRequested) return SpeedSample.Fail("已取消");
+                        return SpeedSample.Fail("读取响应超时", true);
+                    }
                     catch (ObjectDisposedException) { return SpeedSample.Fail("已取消"); }
 
-                    if (n <= 0) return SpeedSample.Fail("服务器未返回数据");
+                    if (n <= 0) return SpeedSample.Fail("服务器未返回数据", true);
                     if (headerLength + n > header.Length) return SpeedSample.Fail("响应头过大");
+                    lastReadTimestamp = Stopwatch.GetTimestamp();
+                    if (ttfbMs <= 0) ttfbMs = total.Elapsed.TotalMilliseconds;
 
                     Buffer.BlockCopy(buffer, 0, header, headerLength, n);
                     headerLength += n;
@@ -1093,7 +1150,7 @@ namespace BatchTcping
                 }
 
                 int bodyStart = headerEnd + 4;
-                int bodyBytes = bodyStart < headerLength ? headerLength - bodyStart : 0;
+                int initialBody = bodyStart < headerLength ? headerLength - bodyStart : 0;
 
                 string headerText = Encoding.ASCII.GetString(header, 0, headerEnd);
                 string[] lines = headerText.Split(new string[] { "\r\n" }, StringSplitOptions.None);
@@ -1103,9 +1160,9 @@ namespace BatchTcping
                 if (status < 200 || status >= 300)
                 {
                     string detail = "";
-                    if (bodyBytes > 0 && bodyBytes <= 64 && bodyStart >= 0 && bodyStart + bodyBytes <= headerLength)
+                    if (initialBody > 0 && initialBody <= 64 && bodyStart >= 0 && bodyStart + initialBody <= headerLength)
                     {
-                        detail = Encoding.ASCII.GetString(header, bodyStart, bodyBytes).Trim();
+                        detail = Encoding.ASCII.GetString(header, bodyStart, initialBody).Trim();
                         if (detail.StartsWith("<", StringComparison.Ordinal)) detail = "";
                     }
                     string message = "HTTP " + status.ToString(CultureInfo.InvariantCulture);
@@ -1129,37 +1186,122 @@ namespace BatchTcping
                 int target = maxBytes;
                 if (contentLength >= 0 && contentLength < target) target = (int)contentLength;
                 if (target < 1) target = 1;
-                if (bodyBytes > target) bodyBytes = target;
+                if (initialBody > target) initialBody = target;
 
-                while (bodyBytes < target)
+                long totalBodyBytes = initialBody;
+                long firstBodyTimestamp = initialBody > 0 ? lastReadTimestamp : 0;
+                long lastDataTimestamp = firstBodyTimestamp;
+                long measureStartTimestamp = 0;
+                long measuredBytes = 0;
+                bool eof = false;
+                bool timedOut = false;
+                bool stalled = false;
+                bool interrupted = false;
+
+                while (totalBodyBytes < target)
                 {
-                    if (token.IsCancellationRequested) break;
-                    if (total.ElapsedMilliseconds > timeoutMs) break;
+                    if (token.IsCancellationRequested) return SpeedSample.Fail("已取消");
+                    int remainingOverall = timeoutMs - (int)total.ElapsedMilliseconds;
+                    if (remainingOverall <= 0) { timedOut = true; break; }
 
-                    int want = (int)Math.Min(buffer.Length, target - bodyBytes);
-                    if (want < 1) break;
+                    int readTimeout = Math.Min(remainingOverall, StallTimeoutMs);
+                    if (lastDataTimestamp != 0)
+                    {
+                        long gapMs = (Stopwatch.GetTimestamp() - lastDataTimestamp) * 1000 / frequency;
+                        int stallLeft = (int)Math.Max(1, StallTimeoutMs - gapMs);
+                        if (stallLeft < readTimeout) readTimeout = stallLeft;
+                    }
+                    try { stream.ReadTimeout = Math.Max(1, readTimeout); }
+                    catch { }
 
+                    int want = (int)Math.Min(buffer.Length, target - totalBodyBytes);
                     int n;
                     try { n = stream.Read(buffer, 0, want); }
-                    catch (IOException) { break; }
-                    catch (ObjectDisposedException) { break; }
-                    if (n <= 0) break;
-                    bodyBytes += n;
+                    catch (IOException)
+                    {
+                        if (token.IsCancellationRequested) return SpeedSample.Fail("已取消");
+                        long now = Stopwatch.GetTimestamp();
+                        long gapMs = lastDataTimestamp == 0 ? StallTimeoutMs : (now - lastDataTimestamp) * 1000 / frequency;
+                        if (gapMs >= StallTimeoutMs - 300) stalled = true;
+                        else if (total.ElapsedMilliseconds >= timeoutMs - 100) timedOut = true;
+                        else interrupted = true;
+                        break;
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        if (token.IsCancellationRequested) return SpeedSample.Fail("已取消");
+                        interrupted = true;
+                        break;
+                    }
+
+                    if (n <= 0) { eof = true; break; }
+
+                    long nowTicks = Stopwatch.GetTimestamp();
+                    totalBodyBytes += n;
+                    if (firstBodyTimestamp == 0) firstBodyTimestamp = nowTicks;
+                    lastDataTimestamp = nowTicks;
+
+                    if (measureStartTimestamp == 0)
+                    {
+                        if (nowTicks - firstBodyTimestamp >= warmupTicks)
+                        {
+                            measureStartTimestamp = nowTicks;
+                            measuredBytes = 0;
+                        }
+                    }
+                    else
+                    {
+                        measuredBytes += n;
+                    }
                 }
 
                 total.Stop();
+                long endTimestamp = Stopwatch.GetTimestamp();
                 if (token.IsCancellationRequested) return SpeedSample.Fail("已取消");
-                if (bodyBytes < 4096)
-                    return SpeedSample.Fail("数据过少（" + bodyBytes.ToString(CultureInfo.InvariantCulture) + " 字节）");
 
-                double seconds = total.Elapsed.TotalSeconds;
-                if (seconds < 0.001) seconds = 0.001;
+                string mbText = (totalBodyBytes / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture);
+                bool reachedTarget = totalBodyBytes >= target;
+
+                if (stalled)
+                    return SpeedSample.Fail("下载停滞（" + mbText + " MB 后 " + (StallTimeoutMs / 1000) + " 秒无数据）", true);
+                if (interrupted)
+                    return SpeedSample.Fail("连接中断（已收到 " + mbText + " MB）", true);
+                if (eof && !reachedTarget && contentLength >= 0)
+                    return SpeedSample.Fail("下载不完整（" + mbText + " MB 后提前断开）", true);
+                if (!reachedTarget && !eof && !timedOut)
+                    return SpeedSample.Fail("连接中断（已收到 " + mbText + " MB）", true);
+
+                if (totalBodyBytes < MinValidBytes)
+                    return SpeedSample.Fail("数据过少（" + totalBodyBytes.ToString(CultureInfo.InvariantCulture) + " 字节）");
+
+                // 稳态区间：首字节后跳过 WarmupMs 的慢启动阶段，至少要有 200ms 且 64KB 的样本才采用
+                long rateBytes = 0;
+                double rateSeconds = 0;
+                if (measureStartTimestamp != 0)
+                {
+                    double steadySeconds = (endTimestamp - measureStartTimestamp) / (double)frequency;
+                    if (steadySeconds >= 0.2 && measuredBytes >= 65536)
+                    {
+                        rateBytes = measuredBytes;
+                        rateSeconds = steadySeconds;
+                    }
+                }
+                if (rateBytes == 0)
+                {
+                    // 极快（整个下载在预热期内完成）或极慢的兜底：按整次请求的平均速率
+                    rateBytes = totalBodyBytes;
+                    rateSeconds = total.Elapsed.TotalSeconds;
+                }
+                if (rateSeconds < 0.001) rateSeconds = 0.001;
 
                 SpeedSample result = new SpeedSample();
                 result.Ok = true;
-                result.Bytes = bodyBytes;
-                result.Seconds = seconds;
-                result.Mbps = bodyBytes * 8.0 / seconds / 1000000.0;
+                result.Bytes = rateBytes;
+                result.Seconds = rateSeconds;
+                result.Mbps = rateBytes * 8.0 / rateSeconds / 1000000.0;
+                result.TtfbMs = ttfbMs;
+                if (timedOut && !reachedTarget)
+                    result.Note = "限时" + (timeoutMs / 1000) + "s·已下" + mbText + "MB";
                 return result;
             }
             catch (Exception ex)
@@ -1293,7 +1435,12 @@ namespace BatchTcping
         public static string SpeedStatusText(CheckResult r)
         {
             if (!r.SpeedAttempted) return "-";
-            if (r.Mbps >= 0) return "正常";
+            if (r.Mbps >= 0)
+            {
+                if (!string.IsNullOrEmpty(r.SpeedNote)) return Shorten(r.SpeedNote, 40);
+                if (r.SpeedAttempts > 1) return "正常·重试" + (r.SpeedAttempts - 1).ToString(CultureInfo.InvariantCulture);
+                return "正常";
+            }
             return Shorten(r.SpeedError, 40);
         }
 
@@ -1657,7 +1804,7 @@ namespace BatchTcping
             speedGroup.Controls.Add(_speedConcurrency);
 
             Label speedHint = new Label();
-            speedHint.Text = "左侧列表可直接测速；选中行时只测选中；TUN/代理会影响结果";
+            speedHint.Text = "稳态测速：跳过慢启动、停滞自动重试；冲排名请把并发设为 1，并发>1 会互相抢带宽";
             speedHint.AutoSize = false;
             speedHint.Width = 440;
             speedHint.Height = 30;
@@ -2442,6 +2589,9 @@ namespace BatchTcping
                 r.SpeedBytes = 0;
                 r.SpeedSeconds = 0;
                 r.SpeedError = "";
+                r.SpeedNote = "";
+                r.SpeedAttempts = 0;
+                r.SpeedTtfbMs = 0;
 
                 ListViewItem it;
                 if (_rowLookup.TryGetValue(r, out it))
@@ -2484,6 +2634,8 @@ namespace BatchTcping
             int maxBytes = s.SpeedSizeMb * 1024 * 1024;
             int timeoutMs = s.SpeedTimeoutSec * 1000;
             int workerCount = Math.Min(Math.Max(1, s.SpeedConcurrency), targets.Count);
+            if (workerCount > 1)
+                _lblState.Text = "测速中… 0/" + _total + "（并发 " + workerCount + " 会互相抢带宽，精准排名请把并发设为 1）";
             int next = -1;
             Task[] workers = new Task[workerCount];
 
@@ -2566,6 +2718,7 @@ namespace BatchTcping
                 r.SpeedBytes = update.Sample.Bytes;
                 r.SpeedSeconds = update.Sample.Seconds;
                 r.SpeedError = "";
+                r.SpeedNote = update.Sample.Note ?? "";
             }
             else
             {
@@ -2573,7 +2726,10 @@ namespace BatchTcping
                 r.SpeedBytes = 0;
                 r.SpeedSeconds = 0;
                 r.SpeedError = update.Sample.Error;
+                r.SpeedNote = "";
             }
+            r.SpeedAttempts = update.Sample.Attempts;
+            r.SpeedTtfbMs = update.Sample.TtfbMs;
 
             ListViewItem it;
             if (_rowLookup.TryGetValue(r, out it))
@@ -2673,12 +2829,18 @@ namespace BatchTcping
                 if (r.Mbps >= 0)
                 {
                     tip += string.Format(CultureInfo.CurrentCulture,
-                        "\r\n测速：{0:0.0} Mbps（{1:0.0} MB / {2:0.0} 秒）",
-                        r.Mbps, r.SpeedBytes / 1048576.0, r.SpeedSeconds);
+                        "\r\n测速：{0:0.0} Mbps（计量 {1:0.0} MB / {2:0.00} 秒，首字节 {3:0} ms）",
+                        r.Mbps, r.SpeedBytes / 1048576.0, r.SpeedSeconds, r.SpeedTtfbMs);
+                    if (r.SpeedAttempts > 1)
+                        tip += "，前 " + (r.SpeedAttempts - 1).ToString(CultureInfo.InvariantCulture) + " 次异常已自动重试";
+                    if (!string.IsNullOrEmpty(r.SpeedNote))
+                        tip += "\r\n" + r.SpeedNote;
                 }
                 else
                 {
                     tip += "\r\n测速失败：" + r.SpeedError;
+                    if (r.SpeedAttempts > 1)
+                        tip += "（共尝试 " + r.SpeedAttempts.ToString(CultureInfo.InvariantCulture) + " 次）";
                 }
             }
             return tip;
@@ -3650,6 +3812,7 @@ namespace BatchTcping
                             r.SpeedBytes = sample.Bytes;
                             r.SpeedSeconds = sample.Seconds;
                             r.SpeedError = "";
+                            r.SpeedNote = sample.Note ?? "";
                         }
                         else
                         {
@@ -3657,7 +3820,10 @@ namespace BatchTcping
                             r.SpeedBytes = 0;
                             r.SpeedSeconds = 0;
                             r.SpeedError = sample.Error;
+                            r.SpeedNote = "";
                         }
+                        r.SpeedAttempts = sample.Attempts;
+                        r.SpeedTtfbMs = sample.TtfbMs;
 
                         int d = Interlocked.Increment(ref done);
                         if (!Console.IsErrorRedirected && targets.Count > 5 && (d % 5 == 0 || d == targets.Count))
@@ -3712,7 +3878,7 @@ namespace BatchTcping
         {
             string header = Pad("IP", 18) + PadLeft("端口", 6) + "  " + Pad("成功/次数", 10) + Pad("丢包", 7)
                 + PadLeft("最小", 8) + PadLeft("平均", 8) + PadLeft("最大", 8) + "  ";
-            if (showSpeed) header += PadLeft("测速Mbps", 10) + "  ";
+            if (showSpeed) header += PadLeft("测速Mbps", 10) + "  " + Pad("测速结果", 18);
             header += "状态";
             Console.WriteLine(header);
 
@@ -3735,6 +3901,7 @@ namespace BatchTcping
                 {
                     Console.Write(PadLeft(Fmt.SpeedMbpsText(r), 10));
                     Console.Write("  ");
+                    Console.Write(Pad(Fmt.SpeedStatusText(r), 18));
                 }
 
                 bool useColor = !Console.IsOutputRedirected;
@@ -3830,7 +3997,7 @@ namespace BatchTcping
             Console.WriteLine("  --speed-url URL   启用下载测速（只测 TCPing 成功的主机）");
             Console.WriteLine("  --speed-size 10   每个 IP 最多下载多少 MB（1-100，默认 10）");
             Console.WriteLine("  --speed-timeout 20 单个 IP 测速超时秒数（5-120，默认 20）");
-            Console.WriteLine("  --speed-concurrency 1 测速并发（1-8，默认 1）");
+            Console.WriteLine("  --speed-concurrency 1 测速并发（1-8，默认 1；冲排名请保持 1，>1 会互抢带宽仅适合粗筛）");
             Console.WriteLine("  --csv 结果.csv    同时导出 CSV");
             Console.WriteLine("  -h, --help        显示帮助");
             Console.WriteLine();
@@ -3841,6 +4008,7 @@ namespace BatchTcping
             Console.WriteLine();
             Console.WriteLine("测速说明：");
             Console.WriteLine("  测速会连接每个 IP 的 443（按测速地址的端口），用 SNI/Host=测速地址域名下载数据；");
+            Console.WriteLine("  吞吐量取首字节之后的稳态区间（跳过前 300ms 慢启动），停滞 3 秒或提前断开会自动重试（最多 3 次）；");
             Console.WriteLine("  若开着 Clash TUN / 全局代理，测到的是代理链路速度，测直连请先关闭 TUN。");
             Console.WriteLine();
             Console.WriteLine("退出码：0 = 全部成功，1 = 有失败主机，2 = 参数或输入错误");

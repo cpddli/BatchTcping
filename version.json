@@ -1,5 +1,5 @@
 {
-  "version": "1.2.1",
-  "url": "https://github.com/cpddli/BatchTcping/releases/download/v1.2.1/BatchTcping.exe",
-  "notes": "修复域名记录较多时只解析出约 30 个 IP：直接向权威 DNS 查询完整记录集，实测 106 条 A 记录全部展开。"
+  "version": "1.2.2",
+  "url": "https://github.com/cpddli/BatchTcping/releases/download/v1.2.2/BatchTcping.exe",
+  "notes": "测速逻辑升级：剔除首字节等待并跳过慢启动，按稳态区间计算吞吐量；连续 3 秒无数据判定停滞并自动重试，不再把卡住的连接误报为 0.x Mbps。冲排名建议测速并发设为 1。"
 }
