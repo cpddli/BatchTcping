@@ -268,10 +268,17 @@ namespace BatchTcping
     {
         private static readonly string[] DohProviders = new string[]
         {
+            "https://doh.pub/dns-query?name={0}&type={1}",
             "https://dns.alidns.com/resolve?name={0}&type={1}",
             "https://dns.google/resolve?name={0}&type={1}",
             "https://cloudflare-dns.com/dns-query?name={0}&type={1}"
         };
+
+        private static readonly Dictionary<string, List<string>> NsCache =
+            new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, List<IPAddress>> NsAddressCache =
+            new Dictionary<string, List<IPAddress>>(StringComparer.OrdinalIgnoreCase);
+        private static readonly object CacheLock = new object();
 
         private static readonly System.Web.Script.Serialization.JavaScriptSerializer Json =
             new System.Web.Script.Serialization.JavaScriptSerializer();
@@ -292,7 +299,11 @@ namespace BatchTcping
             return false;
         }
 
-        /// <summary>优先用 DoH 拿记录（本地 DNS 可能被代理/运营商改写），失败再退回系统 DNS。</summary>
+        /// <summary>
+        /// 优先用 DoH 拿记录（本地 DNS 可能被代理/运营商改写），失败再退回系统 DNS。
+        /// 同时直接向权威 DNS 服务器要完整 RRset：递归 DoH 面对大响应可能只返回前几十条，
+        /// 权威服务器的 TCP 响应才包含该域名的全部 IP。
+        /// </summary>
         private static List<IPAddress> ResolveAddresses(string host, int timeoutMs, ResolveMode mode, out string source)
         {
             source = "";
@@ -301,19 +312,9 @@ namespace BatchTcping
             List<string> usedSources = new List<string>();
 
             if (mode == ResolveMode.All || mode == ResolveMode.V4)
-            {
-                string v4Source = "";
-                List<IPAddress> v4 = QueryDoh(host, 1, timeoutMs, ref v4Source);   // A
-                if (v4.Count > 0) usedSources.Add(v4Source);
-                Merge(list, seen, v4);
-            }
+                ResolveFamily(host, DnsRecordTypes.A, timeoutMs, list, seen, usedSources);
             if (mode == ResolveMode.All || mode == ResolveMode.V6)
-            {
-                string v6Source = "";
-                List<IPAddress> v6 = QueryDoh(host, 28, timeoutMs, ref v6Source);  // AAAA
-                if (v6.Count > 0) usedSources.Add(v6Source);
-                Merge(list, seen, v6);
-            }
+                ResolveFamily(host, DnsRecordTypes.AAAA, timeoutMs, list, seen, usedSources);
 
             if (list.Count > 0)
             {
@@ -338,6 +339,43 @@ namespace BatchTcping
             return list;
         }
 
+        /// <summary>解析一个地址族（A 或 AAAA）：递归 DoH + 权威 DNS TCP，两边结果取并集。</summary>
+        private static void ResolveFamily(string host, int type, int timeoutMs, List<IPAddress> list,
+            HashSet<string> seen, List<string> usedSources)
+        {
+            List<IPAddress> auth = new List<IPAddress>();
+            string authSource = "";
+            try { auth = QueryAuthoritative(host, type, timeoutMs, ref authSource); }
+            catch { }
+
+            // 权威结果已经是完整 RRset；递归 DoH 只用来补充不同线路/地域的额外记录，
+            // 因此给第一个 DoH 提供商一个很短的超时即可，失败或 502 都不再拖慢解析。
+            List<IPAddress> doh = new List<IPAddress>();
+            string dohSource = "";
+            try
+            {
+                if (auth.Count > 0)
+                    doh = QueryDohLimited(host, type, Math.Min(timeoutMs, 1200), ref dohSource, 1);
+                else
+                    doh = QueryDoh(host, type, timeoutMs, ref dohSource);
+            }
+            catch { }
+
+            if (auth.Count > 0)
+            {
+                int before = list.Count;
+                Merge(list, seen, auth);
+                if (list.Count > before && !usedSources.Contains(authSource)) usedSources.Add(authSource);
+            }
+            if (doh.Count > 0)
+            {
+                int before = list.Count;
+                Merge(list, seen, doh);
+                // 权威结果已经完整时不再把递归 DoH 写进来源；权威失败时才标注 DoH 来源。
+                if (list.Count > before && !usedSources.Contains(dohSource)) usedSources.Add(dohSource);
+            }
+        }
+
         private static void Merge(List<IPAddress> target, HashSet<string> seen, List<IPAddress> add)
         {
             foreach (IPAddress ip in add)
@@ -348,69 +386,368 @@ namespace BatchTcping
 
         private static List<IPAddress> QueryDoh(string host, int type, int timeoutMs, ref string source)
         {
+            return QueryDohLimited(host, type, timeoutMs, ref source, DohProviders.Length);
+        }
+
+        private static List<IPAddress> QueryDohLimited(string host, int type, int timeoutMs, ref string source, int maxProviders)
+        {
             List<IPAddress> list = new List<IPAddress>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int providerIndex = 0; providerIndex < DohProviders.Length && providerIndex < maxProviders; providerIndex++)
+            {
+                string template = DohProviders[providerIndex];
+                try
+                {
+                    string providerHost;
+                    string body = DohRequest(template, host, type, timeoutMs, out providerHost);
+                    if (string.IsNullOrEmpty(body)) continue;
+
+                    Dictionary<string, object> root = Json.DeserializeObject(body) as Dictionary<string, object>;
+                    if (root == null) continue;
+                    int status = GetDohStatus(root);
+
+                    object[] answers = null;
+                    object answerValue;
+                    if (root.TryGetValue("Answer", out answerValue)) answers = answerValue as object[];
+                    if (answers != null)
+                    {
+                        foreach (object item in answers)
+                        {
+                            Dictionary<string, object> entry = item as Dictionary<string, object>;
+                            if (entry == null) continue;
+
+                            object t;
+                            if (!entry.TryGetValue("type", out t) || t == null) continue;
+                            int recordType;
+                            if (!int.TryParse(Convert.ToString(t, CultureInfo.InvariantCulture), out recordType)) continue;
+                            if (recordType != type) continue;
+
+                            object d;
+                            if (!entry.TryGetValue("data", out d) || d == null) continue;
+
+                            IPAddress ip;
+                            if (IPAddress.TryParse(Convert.ToString(d, CultureInfo.InvariantCulture), out ip) && seen.Add(ip.ToString()))
+                                list.Add(ip);
+                        }
+                    }
+
+                    if (list.Count > 0)
+                    {
+                        source = providerHost;
+                        return list;
+                    }
+                    // NOERROR/NODATA 或 NXDOMAIN 已经是明确答复，不必再等后面可能超时的 DoH。
+                    if (status == 0 || status == 3) return list;
+                }
+                catch { }
+            }
+
+            return list;
+        }
+
+        private static string DohRequest(string template, string host, int type, int timeoutMs, out string providerHost)
+        {
+            string url = string.Format(CultureInfo.InvariantCulture, template,
+                Uri.EscapeDataString(host), type.ToString(CultureInfo.InvariantCulture));
+            providerHost = new Uri(url).Host;
+
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.KeepAlive = false;
+            req.UserAgent = "BatchTcping/" + AppInfo.Version;
+            req.Accept = "application/dns-json";
+
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (StreamReader reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                return reader.ReadToEnd();
+            }
+        }
+
+        private static int GetDohStatus(Dictionary<string, object> root)
+        {
+            object value;
+            if (root.TryGetValue("Status", out value) && value != null)
+            {
+                int status;
+                if (int.TryParse(Convert.ToString(value, CultureInfo.InvariantCulture), out status)) return status;
+            }
+            return -1;
+        }
+
+        /// <summary>用递归 DoH 查询 NS 等名称类记录（只取 Answer 里指定类型的条目）。</summary>
+        private static List<string> QueryDohNames(string host, int type, int timeoutMs, ref string source)
+        {
+            List<string> list = new List<string>();
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (string template in DohProviders)
             {
                 try
                 {
-                    string url = string.Format(CultureInfo.InvariantCulture, template,
-                        Uri.EscapeDataString(host), type.ToString(CultureInfo.InvariantCulture));
-
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-                    req.Timeout = timeoutMs;
-                    req.ReadWriteTimeout = timeoutMs;
-                    req.KeepAlive = false;
-                    req.UserAgent = "BatchTcping/1.2";
-                    req.Accept = "application/dns-json";
-
-                    string body;
-                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                    using (StreamReader reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
-                    {
-                        body = reader.ReadToEnd();
-                    }
-
+                    string providerHost;
+                    string body = DohRequest(template, host, type, timeoutMs, out providerHost);
                     if (string.IsNullOrEmpty(body)) continue;
 
                     Dictionary<string, object> root = Json.DeserializeObject(body) as Dictionary<string, object>;
                     if (root == null) continue;
+                    int status = GetDohStatus(root);
 
                     object[] answers = null;
                     object answerValue;
                     if (root.TryGetValue("Answer", out answerValue)) answers = answerValue as object[];
-                    if (answers == null) continue;
-
-                    foreach (object item in answers)
+                    if (answers != null)
                     {
-                        Dictionary<string, object> entry = item as Dictionary<string, object>;
-                        if (entry == null) continue;
+                        foreach (object item in answers)
+                        {
+                            Dictionary<string, object> entry = item as Dictionary<string, object>;
+                            if (entry == null) continue;
 
-                        object t;
-                        if (!entry.TryGetValue("type", out t) || t == null) continue;
-                        int recordType;
-                        if (!int.TryParse(Convert.ToString(t, CultureInfo.InvariantCulture), out recordType)) continue;
-                        if (recordType != type) continue;
+                            object t;
+                            if (!entry.TryGetValue("type", out t) || t == null) continue;
+                            int recordType;
+                            if (!int.TryParse(Convert.ToString(t, CultureInfo.InvariantCulture), out recordType)) continue;
+                            if (recordType != type) continue;
 
-                        object d;
-                        if (!entry.TryGetValue("data", out d) || d == null) continue;
-
-                        IPAddress ip;
-                        if (IPAddress.TryParse(Convert.ToString(d, CultureInfo.InvariantCulture), out ip) && seen.Add(ip.ToString()))
-                            list.Add(ip);
+                            object d;
+                            if (!entry.TryGetValue("data", out d) || d == null) continue;
+                            string name = Convert.ToString(d, CultureInfo.InvariantCulture).Trim().TrimEnd('.');
+                            if (name.Length > 0 && seen.Add(name)) list.Add(name);
+                        }
                     }
 
                     if (list.Count > 0)
                     {
-                        source = new Uri(url).Host;
+                        source = providerHost;
                         return list;
                     }
+                    if (status == 0 || status == 3) return list;
                 }
                 catch { }
             }
 
             return list;
+        }
+
+        /// <summary>
+        /// 从主机名往上找到所在区域的权威 NS 列表。
+        /// 例如 cdn.example.com → 先查 cdn.example.com 的 NS（没有），再查 example.com 的 NS（命中）。
+        /// </summary>
+        private static List<string> GetAuthoritativeNameservers(string host, int timeoutMs)
+        {
+            string name = (host ?? "").Trim().TrimEnd('.');
+            while (!string.IsNullOrEmpty(name))
+            {
+                string key = name.ToLowerInvariant();
+                lock (CacheLock)
+                {
+                    List<string> cached;
+                    if (NsCache.TryGetValue(key, out cached)) return new List<string>(cached);
+                }
+
+                List<string> ns = null;
+                try
+                {
+                    string provider = "";
+                    ns = QueryDohNames(name, DnsRecordTypes.NS, timeoutMs, ref provider);
+                }
+                catch { }
+
+                if (ns != null && ns.Count > 0)
+                {
+                    lock (CacheLock) { NsCache[key] = new List<string>(ns); }
+                    return ns;
+                }
+
+                int dot = name.IndexOf('.');
+                if (dot < 0) break;
+                name = name.Substring(dot + 1);
+            }
+            return new List<string>();
+        }
+
+        /// <summary>解析权威 NS 主机名本身对应的 IP（优先 IPv4，避免本机没有 v6 出口时卡住）。</summary>
+        private static List<IPAddress> ResolveNameserverAddresses(string nsName, int timeoutMs)
+        {
+            string key = (nsName ?? "").ToLowerInvariant();
+            lock (CacheLock)
+            {
+                List<IPAddress> cached;
+                if (NsAddressCache.TryGetValue(key, out cached)) return new List<IPAddress>(cached);
+            }
+
+            List<IPAddress> found = new List<IPAddress>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                string source = "";
+                foreach (IPAddress ip in QueryDoh(nsName, DnsRecordTypes.A, timeoutMs, ref source))
+                    if (seen.Add(ip.ToString())) found.Add(ip);
+                foreach (IPAddress ip in QueryDoh(nsName, DnsRecordTypes.AAAA, timeoutMs, ref source))
+                    if (seen.Add(ip.ToString())) found.Add(ip);
+            }
+            catch { }
+
+            if (found.Count == 0)
+            {
+                try
+                {
+                    foreach (IPAddress raw in Dns.GetHostAddresses(nsName))
+                    {
+                        IPAddress ip = raw;
+                        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && ip.IsIPv4MappedToIPv6)
+                            ip = ip.MapToIPv4();
+                        if (seen.Add(ip.ToString())) found.Add(ip);
+                    }
+                }
+                catch { }
+            }
+
+            List<IPAddress> ordered = new List<IPAddress>();
+            foreach (IPAddress ip in found)
+                if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork) ordered.Add(ip);
+            foreach (IPAddress ip in found)
+                if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6) ordered.Add(ip);
+
+            if (ordered.Count > 0)
+            {
+                lock (CacheLock) { NsAddressCache[key] = new List<IPAddress>(ordered); }
+            }
+            return ordered;
+        }
+
+        private sealed class AuthReply
+        {
+            public DnsWireMessage Message;
+            public string NsName;
+        }
+
+        /// <summary>
+        /// 直接向权威 DNS 服务器查询（TCP），拿到该地址族的完整记录；
+        /// 支持 CNAME 链（同区域一次返回，跨区域逐跳跟进）。任何一步失败都返回空列表，
+        /// 由调用方继续使用递归 DoH / 系统 DNS 的结果。
+        /// 同一区域的多台 NS、多个任播 IP 并行查询，谁先返回有效答复就用谁，避免个别 IP 不通时干等超时。
+        /// </summary>
+        private static List<IPAddress> QueryAuthoritative(string host, int type, int timeoutMs, ref string source)
+        {
+            List<IPAddress> result = new List<IPAddress>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string current = (host ?? "").Trim().TrimEnd('.');
+
+            for (int hop = 0; hop < 8 && current.Length > 0; hop++)
+            {
+                List<string> nsNames = GetAuthoritativeNameservers(current, timeoutMs);
+                if (nsNames.Count == 0) break;
+
+                bool gotAuthAnswer = false;
+                string nextTarget = null;
+                string queryName = current;
+                int attemptTimeout = Math.Min(timeoutMs, 3000);
+                if (attemptTimeout < 500) attemptTimeout = timeoutMs;
+
+                List<Task<AuthReply>> pending = new List<Task<AuthReply>>();
+                foreach (string nsName in nsNames)
+                {
+                    List<IPAddress> nsIps = ResolveNameserverAddresses(nsName, timeoutMs);
+                    foreach (IPAddress candidateIp in nsIps)
+                    {
+                        IPAddress nsIp = candidateIp;
+                        string nsNameCopy = nsName;
+                        pending.Add(Task.Factory.StartNew<AuthReply>(delegate
+                        {
+                            try
+                            {
+                                AuthReply reply = new AuthReply();
+                                reply.Message = DnsWireClient.QueryTcp(nsIp, queryName, type, attemptTimeout);
+                                reply.NsName = nsNameCopy;
+                                return reply;
+                            }
+                            catch { return null; }
+                        }, TaskCreationOptions.LongRunning));
+                    }
+                }
+
+                while (pending.Count > 0)
+                {
+                    Task<AuthReply> finished = Task.WhenAny(pending).Result;
+                    pending.Remove(finished);
+                    AuthReply reply = null;
+                    try { reply = finished.Result; }
+                    catch { }
+                    if (reply == null || reply.Message == null) continue;
+
+                    DnsWireMessage msg = reply.Message;
+                    if (msg.Truncated || msg.RCode != 0 || !msg.Authoritative) continue;
+                    gotAuthAnswer = true;
+
+                    Dictionary<string, string> cnameMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (DnsWireRecord rec in msg.Answers)
+                    {
+                        if (rec.Type == DnsRecordTypes.CNAME && !string.IsNullOrEmpty(rec.Target))
+                            cnameMap[rec.Name] = rec.Target;
+                    }
+
+                    List<string> chain = new List<string>();
+                    HashSet<string> chainSeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    string cursor = queryName;
+                    while (!string.IsNullOrEmpty(cursor) && chainSeen.Add(cursor))
+                    {
+                        chain.Add(cursor);
+                        string target;
+                        if (!cnameMap.TryGetValue(cursor, out target)) break;
+                        cursor = target;
+                    }
+                    string canonical = chain[chain.Count - 1];
+
+                    foreach (DnsWireRecord rec in msg.Answers)
+                    {
+                        if (rec.Type != type || rec.Address == null) continue;
+                        bool inChain = false;
+                        foreach (string nameInChain in chain)
+                        {
+                            if (string.Equals(nameInChain, rec.Name, StringComparison.OrdinalIgnoreCase))
+                            {
+                                inChain = true;
+                                break;
+                            }
+                        }
+                        if (!inChain) continue;
+
+                        IPAddress ip = rec.Address;
+                        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 && ip.IsIPv4MappedToIPv6)
+                            ip = ip.MapToIPv4();
+                        if (type == DnsRecordTypes.A && ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
+                        if (type == DnsRecordTypes.AAAA && ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6) continue;
+                        if (seen.Add(ip.ToString())) result.Add(ip);
+                    }
+
+                    if (result.Count > 0)
+                    {
+                        source = "权威 DNS " + reply.NsName + "(TCP)";
+                        return result;
+                    }
+
+                    if (!string.Equals(canonical, queryName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        nextTarget = canonical;
+                        break;
+                    }
+
+                    // 权威服务器明确答复 NOERROR 但没有该类型记录：NODATA。
+                    return result;
+                }
+
+                if (!gotAuthAnswer) break;
+                if (nextTarget != null)
+                {
+                    current = nextTarget;
+                    continue;
+                }
+                break;
+            }
+            return result;
         }
 
         public static List<HostSpec> Expand(List<HostSpec> hosts, int timeoutMs, ResolveMode mode, List<string> notes)

@@ -13,7 +13,7 @@ namespace BatchTcping
     internal static class AppInfo
     {
         // 发布新版本时改这里，并同步更新根目录 version.json 里的 version
-        public const string Version = "1.2.0";
+        public const string Version = "1.2.1";
 
         // 默认更新地址：GitHub Release 的 version.json 资产（用 latest 自动指向最新版本）。
         // 用 github.com 主站而不是 raw.githubusercontent.com，避免后者在某些网络被重置。

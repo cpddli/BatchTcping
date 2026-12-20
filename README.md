@@ -1,4 +1,4 @@
-# 批量 TCPing 工具 v1.2
+# 批量 TCPing 工具 v1.2.1
 
 一个 Windows 小工具：粘贴一批 IP / 域名，批量测试 TCP 端口连通性和延迟；对成功的主机再做**批量下载测速**，最后按速度挑出最快的 IP，并能**一键把挑好的 IP 加到你自己的 CF DNS 记录**里。免安装，双击即用。
 
@@ -159,9 +159,10 @@ https://example.com/path
 
   ![域名解析全部/v4/v6 选项](screenshot-v6.png)
 
-  - 解析优先走 DoH（`dns.alidns.com` → `dns.google` → `cloudflare-dns.com`），避免本地 DNS 被代理/TUN 改写成假 IP；全部失败才退回系统 DNS（也会按所选地址族过滤）。
+  - 解析优先走 DoH（`doh.pub` → `dns.alidns.com` → `dns.google` → `cloudflare-dns.com`），避免本地 DNS 被代理/TUN 改写成假 IP。
+  - **记录很多时也能拿到全部 IP**：公共递归 DoH 面对同一域名的几十上百条 A/AAAA 记录时可能只返回前一部分（甚至返回 SERVFAIL）。工具会同时找出该域名的权威 DNS 服务器，**并行直连它们的多个地址并用 TCP 查询完整记录集**（不受 UDP 截断影响），再与递归 DoH 的结果合并去重；支持同区域及跨区域的 CNAME 链。只有权威查询全部失败时才退回递归 DoH / 系统 DNS（系统 DNS 同样按所选地址族过滤）。
   - 勾选“TLS 握手”时，这些 IP 会自动用**原域名**作 SNI（不用再手动填 SNI 框），能验证该 CDN 域名在各 IP 上是否正常响应。
-  - 悬停行可在提示里看到“由域名 xxx 解析得到”；解析结果（用了哪个 DoH、解析出哪些 IP）显示在左下角状态栏的提示里。
+  - 悬停行可在提示里看到“由域名 xxx 解析得到”；解析结果（用了哪个 DoH 或权威 DNS、解析出哪些 IP）显示在左下角状态栏的提示里。
   - 手输的纯 IP 不参与解析展开，原样测试（即使选“仅 v6”，粘进来的 v4 地址也照测）。
 - 表头（`IP地址`、`端口`、`TLS`、`数据中心` 等）、空行、`#` / `//` 开头的行会被忽略。
 - 重复的“地址:端口”自动去重。
@@ -259,8 +260,8 @@ tcping-cli.exe --help
 
 ```json
 {
-  "version": "1.2.0",
-  "url": "https://github.com/cpddli/BatchTcping/releases/download/v1.2.0/BatchTcping.exe",
+  "version": "1.2.1",
+  "url": "https://github.com/cpddli/BatchTcping/releases/download/v1.2.1/BatchTcping.exe",
   "notes": "更新说明"
 }
 ```
@@ -271,11 +272,11 @@ tcping-cli.exe --help
 
 **发布新版本（在开发机上的流程）**
 
-1. 改 `BatchTcping.cs` / `DnsTools.cs` / `Updater.cs`；
+1. 改 `BatchTcping.cs` / `DnsWire.cs` / `DnsTools.cs` / `Updater.cs`；
 2. 把 `Updater.cs` 顶部的 `AppInfo.Version` 和根目录 `version.json` 的 `version`、`url` 同步改大；
 3. 重新编译两个 exe；
 4. `git add -A && git commit && git push`（把源码、version.json 推上去）；
-5. 在 GitHub 建 Release（tag `v1.2.0`），把编译好的 `批量TCPing.exe` 上传为资产 **`BatchTcping.exe`**，同时把 `version.json` 也上传为资产 **`version.json`**；
+5. 在 GitHub 建 Release（tag `v1.2.1`），把编译好的 `批量TCPing.exe` 上传为资产 **`BatchTcping.exe`**，同时把 `version.json` 也上传为资产 **`version.json`**；
 6. 客户端点“检查更新”即可拉取新版本。
 
 > “下次改动自动推送”：源码都在仓库里，每次改完跑第 3、4 步就能把改动推到 GitHub；客户端无需重新下载整个仓库，点“检查更新”就拿到新 exe。
@@ -289,6 +290,7 @@ tcping-cli.exe --help
 | `批量TCPing.exe` | 图形界面主程序 |
 | `tcping-cli.exe` | 命令行版本 |
 | `BatchTcping.cs` | 完整源码（C# / WinForms，主程序） |
+| `DnsWire.cs` | DNS 报文解析与权威 DNS（TCP）查询源码 |
 | `DnsTools.cs` | “快速添加 DNS 记录”源码（Worker API 客户端 + 对话框） |
 | `Updater.cs` | 自动更新（版本对比、下载、替换）源码 |
 | `version.json` | 更新配置（客户端据此判断是否有新版） |
@@ -344,11 +346,11 @@ tcping-cli.exe --help
   /target:winexe /out:批量TCPing.exe /win32icon:app.ico /win32manifest:app.manifest ^
   /optimize+ /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
   /r:System.Web.Extensions.dll /r:System.Security.dll ^
-  BatchTcping.cs DnsTools.cs Updater.cs
+  BatchTcping.cs DnsWire.cs DnsTools.cs Updater.cs
 
 "%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /codepage:65001 /define:CLI ^
   /target:exe /out:tcping-cli.exe /win32icon:app.ico /optimize+ ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
   /r:System.Web.Extensions.dll /r:System.Security.dll ^
-  BatchTcping.cs DnsTools.cs Updater.cs
+  BatchTcping.cs DnsWire.cs DnsTools.cs Updater.cs
 ```
